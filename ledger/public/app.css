@@ -372,3 +372,11 @@ ol.sc { padding-left: 22px; font-size: 14px; } ol.sc li { margin: 8px 0; line-he
 details summary { cursor: pointer; color: var(--acc); }
 
 img.logo { background: none; padding: 0; display: block; } .authbox img.logo.big { width: 72px; height: 72px; border-radius: 0; }
+
+/* ---------- reset ---------- */
+.danger-zone { border-color: var(--neg); }
+.danger-zone h2 { color: var(--neg); }
+.rmode { cursor: pointer; } .rmode .row { margin: 0; gap: 8px; }
+.rmode:has(input:checked) { border-color: var(--neg); background: var(--negbg); }
+.cols2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; } .cols2 ul { margin: 4px 0; padding-left: 18px; } .cols2 li { margin: 2px 0; }
+@media (max-width: 760px) { .cols2 { grid-template-columns: 1fr; } }

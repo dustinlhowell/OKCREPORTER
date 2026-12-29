@@ -549,7 +549,8 @@ function newSession(req, res, uid) {
   q('INSERT INTO sessions(token, user_id, expires) VALUES (?, ?, ?)').run(sid, uid, Date.now() + SESSION_DAYS * DAY);
   res.setHeader('set-cookie', `sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}${isHttps(req) ? '; Secure' : ''}`);
 }
-function seedBudget(blank = false) {
+const defaultRange = () => { const m = today().slice(0, 7); return { start: m, end: `${+m.slice(0, 4) + 1}-12` }; };
+function seedBudget(blank = false, { start, end } = defaultRange()) {
   tx(() => {
     GROUPS.forEach((g, gi) => {
       if (blank && g.kind !== 'income' && !g.debt) return;
@@ -558,7 +559,7 @@ function seedBudget(blank = false) {
         .run(gid, name, emoji, ii, o.rollover ? 1 : 0, o.goal ?? null, o.due ?? null, o.aliases || ''));
     });
     ACCOUNTS.forEach(([name, kind], i) => q('INSERT INTO accounts(name, kind, sort) VALUES (?, ?, ?)').run(name, kind, i));
-    setKv('start_month', '2026-11'); setKv('end_month', '2027-12');
+    setKv('start_month', start); setKv('end_month', end < start ? start : end);
   });
 }
 
@@ -1083,11 +1084,12 @@ route('GET', '/ics/:token', ({ params, req, res, query }) => {
 // ================================================================= bank sync (SimpleFIN), review tray, subscriptions, insights
 // The SimpleFIN access URL is a credential: it's encrypted with a key kept in DATA_DIR/secret.key, which is not part of
 // the database or its off-server backups.
-const VAULT = SF.makeVault((() => {
+function secretKey({ rotate = false } = {}) {
   const f = join(DATA, 'secret.key');
-  try { const k = readFileSync(f); if (k.length === 32) return k; } catch {}
+  if (!rotate) try { const k = readFileSync(f); if (k.length === 32) return k; } catch {}
   const k = randomBytes(32); writeFileSync(f, k, { mode: 0o600 }); return k;
-})());
+}
+let VAULT = SF.makeVault(secretKey());
 const localDate = (unix) => new Date(unix * 1000).toLocaleDateString('sv', { timeZone: TZ });
 function forgetBank(t) { for (const b of [t?.bank_id, t?.bank_id2]) if (b) q('INSERT OR IGNORE INTO bank_ignored(bank_id) VALUES (?)').run(b); }
 const bankName = (raw) => { const c = SF.cleanPayee(raw); return q('SELECT name FROM payee_names WHERE key = ?').get(SF.payeeKey(c))?.name || c; };
@@ -1706,6 +1708,71 @@ route('GET', '/api/backup', () => ({
   offsite: { configured: offsiteConfigured(), s3: s3Configured(), folder: !!OFF.dir, encrypted: !!OFF.pass, status: JSON.parse(kv('offsite_status') || 'null') },
 }));
 route('POST', '/api/backup/run', async () => { await backup({ force: true }); return { ok: true, offsite: JSON.parse(kv('offsite_status') || 'null') }; });
+
+
+// ================================================================= reset
+// Settings → Reset Ledger. "budget": wipe every budget and bank record but keep logins, phone tokens, the Claude
+// connector, the calendar link and notification settings. "factory": wipe everything, back to the setup screen.
+const BUDGET_TABLES = ['lines', 'txns', 'skips', 'recurring', 'debt_adjust', 'debts', 'plans', 'payees', 'payee_names',
+  'bank_ignored', 'bank_accounts', 'bank_links', 'items', 'groups', 'accounts', 'activity', 'notify_log', 'kv'];
+const ACCESS_TABLES = ['sessions', 'api_tokens', 'oauth_clients', 'users'];
+const KEPT_SETTINGS = ['household', 'week_start', 'low_pct', 'large_charge', 'low_balance'];
+async function deleteBackups() {
+  const out = { local: 0, offsite: 0, errors: [] };
+  try {
+    const dir = join(DATA, 'backups');
+    for (const f of readdirSync(dir).filter((f) => /^ledger-\d{4}-\d{2}-\d{2}\.db$/.test(f))) { unlinkSync(join(dir, f)); out.local++; }
+  } catch (e) { if (e.code !== 'ENOENT') out.errors.push(`local backups: ${e.message}`); }
+  if (s3Configured()) {
+    try { const s3 = s3Client(OFF); for (const k of (await s3.list(`${OFF.prefix}/db/`)).filter((k) => /ledger-\d{4}-\d{2}-\d{2}\.db/.test(k))) { await s3.del(k); out.offsite++; } }
+    catch (e) { out.errors.push(`cloud backups: ${e.message}`); }
+  }
+  if (OFF.dir) {
+    try { const d = join(OFF.dir, 'db'); for (const f of readdirSync(d).filter((f) => /^ledger-\d{4}-\d{2}-\d{2}\.db/.test(f))) { unlinkSync(join(d, f)); out.offsite++; } }
+    catch (e) { if (e.code !== 'ENOENT') out.errors.push(`backup folder: ${e.message}`); }
+  }
+  return out;
+}
+async function resetLedger({ mode, uid, blank = false, range, wipeBackups = true }) {
+  const kept = mode === 'budget' ? Object.fromEntries(KEPT_SETTINGS.map((k) => [k, kv(k)]).filter(([, v]) => v != null)) : {};
+  const had = { transactions: q('SELECT COUNT(*) c FROM txns').get().c, banks: q('SELECT COUNT(*) c FROM bank_links').get().c };
+  tx(() => {
+    for (const t of BUDGET_TABLES) q(`DELETE FROM ${t}`).run();
+    if (mode === 'factory') for (const t of ACCESS_TABLES) q(`DELETE FROM ${t}`).run();
+    for (const [k, v] of Object.entries(kept)) setKv(k, v);
+  });
+  // Deleted rows linger in free pages and the WAL until the file is rebuilt: rebuild it so bank data is really gone.
+  store.db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE);');
+  VAULT = SF.makeVault(secretKey({ rotate: true })); // any copy of the old SimpleFIN key can no longer be decrypted
+  pendingTotp.clear(); authCodes.clear(); authRequests.clear();
+  if (mode === 'budget') {
+    seedBudget(blank, range);
+    log(uid, 'reset', `Ledger was reset – new budget ${B.monthLabel(range.start)} to ${B.monthLabel(range.end)}${blank ? ' (blank)' : ''}`);
+  }
+  const backups = wipeBackups ? await deleteBackups() : null;
+  console.log(`[reset] ${mode} reset: ${had.transactions} transaction(s) and ${had.banks} bank connection(s) removed${backups ? `, ${backups.local + backups.offsite} backup(s) deleted` : ''}`);
+  return { ok: true, mode, removed: had, backups, simplefin: had.banks > 0 };
+}
+route('POST', '/api/reset', async ({ user, body, req, res, origin }) => {
+  const a = throttle(req);
+  const mode = body.mode === 'factory' ? 'factory' : body.mode === 'budget' ? 'budget' : bad('Choose what to reset');
+  if (String(body.confirm || '').trim().toUpperCase() !== 'RESET') bad('Type RESET to confirm');
+  const u = q('SELECT * FROM users WHERE id = ?').get(user.id);
+  // 403, not 401: a wrong password here must not sign the person out.
+  if (!checkPw(String(body.password || ''), u.pw)) { failed(req, a); throw new HttpError(403, 'Password is wrong'); }
+  if (u.totp_secret && !checkSecondFactor(u, String(body.code || ''))) { failed(req, a); throw new HttpError(403, 'Enter the current code from your authenticator app (or a recovery code)'); }
+  if (bankBusy) throw new HttpError(409, 'A bank sync is running – try again in a minute');
+  let range;
+  if (mode === 'budget') {
+    range = { ...defaultRange(), ...(B.isMonth(body.start_month) ? { start: body.start_month } : {}), ...(B.isMonth(body.end_month) ? { end: body.end_month } : {}) };
+    if (range.end < range.start) bad('The last month must be on or after the first month');
+  }
+  const r = await resetLedger({ mode, uid: user.id, blank: !!body.blank, range, wipeBackups: body.wipe_backups !== false });
+  loginAttempts.delete(clientIp(req));
+  if (mode === 'factory') res.setHeader('set-cookie', 'sid=; Path=/; Max-Age=0');
+  broadcast('change', { what: 'reset' }, origin);
+  return { ...r, range: range || null };
+});
 
 // ================================================================= server
 const server = http.createServer(async (req, res) => {
