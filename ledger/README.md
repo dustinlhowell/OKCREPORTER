@@ -153,6 +153,28 @@ npm test                          # unit tests for the budget math, snowball, re
 
 **ntfy** needs no server setup: each person pastes their topic URL in **Settings → Notifications**.
 
+## Reset (start over)
+
+**Settings → Reset Ledger** wipes Ledger and starts over. You confirm with your password (plus your authenticator code if two-step sign-in is on) and by typing `RESET`. There are two choices:
+
+| | Start a new budget | Factory reset |
+| --- | --- | --- |
+| Transactions, budget, categories, plans, accounts, debts, bills, subscriptions, payee memory, activity log | Deleted | Deleted |
+| Bank connection and everything imported from the bank | Deleted | Deleted |
+| Logins, two-step sign-in, household members | Kept | Deleted |
+| Phone token (Log Spending shortcut), Claude connector, calendar link | Kept and keep working | Deleted |
+| Notification settings, alert thresholds, budget name | Kept | Deleted |
+| Afterwards | A fresh budget for the months you pick, with or without starter categories | The first-time setup screen |
+
+Both choices also:
+- **rebuild the database file**, so deleted bank data doesn't linger in free space;
+- **replace `secret.key`**, so any old copy of the SimpleFIN key can't be decrypted;
+- **delete Ledger's backups** by default, local and off-server, because they contain bank data. Untick the box to keep them.
+
+Copies made by Unraid's own appdata backup are not touched.
+
+After a reset with bank sync connected, also delete the Ledger connection at bridge.simplefin.org. That revokes the old access on SimpleFIN's side too.
+
 ## Backup & restore
 
 Every night Ledger writes `data/backups/ledger-YYYY-MM-DD.db`, a consistent snapshot. **Settings → Backups** has a *Back up now* button, a CSV export of transactions, and a full JSON export.

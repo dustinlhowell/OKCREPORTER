@@ -491,6 +491,9 @@ async function settingsView(main) {
       <p>Nightly snapshots: ${backup.local.length ? backup.local.map(esc).join(', ') : 'none yet (first one runs a minute after start)'}.</p>
       <p>Off-server copy: ${backup.offsite.configured ? (backup.offsite.status ? (backup.offsite.status.ok ? `✓ ${new Date(backup.offsite.status.at).toLocaleString()} → ${esc(backup.offsite.status.targets.join(', '))}` : `⚠️ ${esc(backup.offsite.status.error)}`) : 'configured, not run yet') : 'not set up (see README – Backblaze B2 / another disk)'}</p>
       <div class="row wrap"><button class="btn" id="bk">Back up now</button><a class="btn" href="/api/export/csv" download>Transactions (CSV)</a><a class="btn" href="/api/export" download>Everything (JSON)</a><button class="btn" id="act">Activity log</button></div></section>
+    <section class="card danger-zone"><h2>⚠️ Reset Ledger</h2>
+      <p>Wipe Ledger and start over: every transaction, budget, debt, bill and all bank data. Choose whether to keep your logins (so your phone shortcut, Claude connector and calendar keep working) or go back to a brand-new install.</p>
+      <button class="btn danger" id="reset">Reset Ledger…</button></section>
     <p class="center"><button class="btn danger" id="out">Sign out</button></p></div>`;
   const form = (id, fn) => { $(id).onsubmit = async (e) => { e.preventDefault(); try { await fn(Object.fromEntries(new FormData(e.target)), e.target); } catch (err) { toast(err.message, 'err'); } }; };
   form('#fs', async (b) => { state.settings = await api('PUT', '/api/settings', { ...b, low_pct: +b.low_pct, large_charge: fromInput(b.large_charge), low_balance: fromInput(b.low_balance) }); toast('Saved'); shell(); route(); });
@@ -506,10 +509,63 @@ async function settingsView(main) {
   $('#bk').onclick = async () => { const r = await api('POST', '/api/backup/run'); toast(r.offsite && !r.offsite.ok ? `Local ✓, off-server failed: ${r.offsite.error}` : 'Backed up ✓'); route(); };
   $('#act').onclick = async () => { const a = await api('GET', '/api/activity'); modal('Activity log', `<ul class="list compact">${a.map((x) => `<li><span class="muted small">${new Date(x.at).toLocaleString()}</span><span class="grow">${esc(x.text)}${x.user_name ? ` <span class="muted small">· ${esc(x.user_name)}</span>` : ''}</span></li>`).join('') || '<li>Nothing yet</li>'}</ul>`); };
   $('#out').onclick = async () => { await api('POST', '/api/logout'); location.reload(); };
+  $('#reset').onclick = () => resetDialog(me);
   $('#tfa').onclick = () => (me.security.totp ? tfaOff() : tfaOn(me.user.email));
   bindCopy();
 }
 const copyField = (v) => `<span class="copy inl"><input readonly value="${esc(v)}"><button class="btn sm" data-copy="${esc(v)}">Copy</button></span>`;
+
+// ------------------------------------------------------------------ reset
+const RESET_KEEPS = ['Your login, password and two-step sign-in', 'Household members', 'Phone token – the Log Spending shortcut keeps working', 'Claude app connector', 'Calendar feed link (Nexus / iPhone)', 'Notification settings, alert thresholds and the budget name'];
+const RESET_WIPES = ['Every transaction, split and note', 'Budget groups, categories and all monthly plans', 'Accounts and balances', 'Debts and the snowball plan', 'Bills, paydays and subscriptions', 'Bank connection, bank accounts and everything imported from the bank', 'Payee memory and the activity log'];
+function resetDialog(me) {
+  const s = state.settings, m = curMonth(), next = `${+m.slice(0, 4) + 1}-12`;
+  const months = B.monthsBetween(B.addMonths(m, -12), B.addMonths(m, 36));
+  const opt = (sel) => months.map((x) => `<option value="${x}" ${x === sel ? 'selected' : ''}>${monthName(x)}</option>`).join('');
+  modal('Reset Ledger', `<form class="resetf">
+    <div class="tools">
+      <label class="tool rmode"><span class="row"><input type="radio" name="mode" value="budget" checked> <b>Start a new budget</b></span><span>Wipe all budget and bank data. Keep logins, so the phone shortcut, Claude and the calendar keep working. Use this for a routine fresh start.</span></label>
+      <label class="tool rmode"><span class="row"><input type="radio" name="mode" value="factory"> <b>Factory reset</b></span><span>Wipe everything, logins included, and return to the first-time setup screen.</span></label>
+    </div>
+    <div class="grid2 fresh"><label>First month<select name="start_month">${opt(m)}</select></label><label>Last month<select name="end_month">${opt(next)}</select></label>
+      <label class="check full"><input type="checkbox" name="starter" checked> Start with the starter categories (untick for a blank budget)</label></div>
+    <div class="cols2 small"><div><b class="neg">Deleted</b><ul id="rwipe"></ul></div><div id="rkeepbox"><b class="pos">Kept</b><ul id="rkeep"></ul></div></div>
+    <label class="check"><input type="checkbox" name="wipe_backups" checked> Also delete Ledger's backups (they contain your bank data)</label>
+    <p class="muted small">Copies made by Unraid's own appdata backup are not touched. To revoke bank access completely, also delete the Ledger connection at bridge.simplefin.org afterwards.</p>
+    <label>Your password<input name="password" type="password" autocomplete="current-password" required></label>
+    ${me.security.totp ? '<label>Authenticator code<input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>' : ''}
+    <label><span>Type <b>RESET</b> to confirm</span><input name="confirm" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>
+    <div class="row end"><button type="button" class="btn" id="rcancel">Cancel</button><button class="btn danger solid" id="rgo" disabled>Reset Ledger</button></div></form>`, (mm, close) => {
+    const f = $('form', mm);
+    const sync = () => {
+      const factory = f.mode.value === 'factory';
+      $('.fresh', mm).hidden = factory;
+      $('#rkeepbox', mm).hidden = factory;
+      $('#rwipe', mm).innerHTML = [...RESET_WIPES, ...(factory ? ['Logins, household members, phone tokens, the Claude connector and the calendar link'] : [])].map((x) => `<li>${esc(x)}</li>`).join('');
+      $('#rkeep', mm).innerHTML = RESET_KEEPS.map((x) => `<li>${esc(x)}</li>`).join('');
+      $('#rgo', mm).disabled = f.confirm.value.trim().toUpperCase() !== 'RESET';
+      $('#rgo', mm).textContent = factory ? 'Factory reset' : 'Reset Ledger';
+    };
+    f.addEventListener('input', sync); f.addEventListener('change', sync); sync();
+    $('#rcancel', mm).onclick = close;
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const factory = f.mode.value === 'factory', btn = $('#rgo', mm);
+      btn.disabled = true; btn.textContent = 'Resetting…';
+      try {
+        const r = await api('POST', '/api/reset', { mode: f.mode.value, password: f.password.value, code: f.code?.value, confirm: f.confirm.value,
+          start_month: f.start_month.value, end_month: f.end_month.value, blank: !f.starter.checked, wipe_backups: f.wipe_backups.checked });
+        close();
+        const bank = r.simplefin ? '<p><b>One more step:</b> sign in at <a href="https://bridge.simplefin.org" target="_blank" rel="noopener">bridge.simplefin.org</a> and delete the Ledger connection under Apps, so the old bank access is revoked there too.</p>' : '';
+        const bk = r.backups?.errors?.length ? `<p class="err">Some backups could not be deleted: ${esc(r.backups.errors.join('; '))}</p>` : '';
+        modal(factory ? 'Ledger is back to a fresh install' : 'Ledger has been reset', `${factory
+          ? '<p>Everything is gone. You’ll now see the first-time setup screen.</p><p>Afterwards: create a new phone token for the Log Spending shortcut, reconnect the Claude app, and re-subscribe to the new calendar link.</p>'
+          : `<p>Your new budget runs <b>${esc(monthName(r.range.start))}</b> to <b>${esc(monthName(r.range.end))}</b>. Your logins, phone shortcut, Claude connector and calendar link still work.</p>`}${bank}${bk}
+          <div class="row end"><button class="btn primary" id="rdone">OK</button></div>`, (m2, c2) => { $('#rdone', m2).onclick = () => { c2(); location.hash = '#/home'; location.reload(); }; }, 'small');
+      } catch (err) { toast(err.message, 'err'); btn.textContent = factory ? 'Factory reset' : 'Reset Ledger'; sync(); }
+    };
+  });
+}
 const bindCopy = () => $$('[data-copy]').forEach((b) => (b.onclick = async () => { try { await navigator.clipboard.writeText(b.dataset.copy); toast('Copied'); } catch { b.previousElementSibling?.select(); } }));
 async function tfaOn() {
   const r = await api('POST', '/api/2fa/setup');
