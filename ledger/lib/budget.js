@@ -151,24 +151,36 @@ export function summarize(items, row) {
 export function snowballOrder(debts) {
   return [...debts].sort((a, b) => a.balance - b.balance || a.min - b.min || String(a.name).localeCompare(String(b.name)));
 }
+// A debt paid every 2 weeks: its payment rule, and its minimum for a month = per-payment minimum × payments that month
+// (2 in most months, 3 in a few). Monthly debts return null and keep their flat minimum.
+export const debtRule = (d) => (d?.freq === 'biweekly' && isDate(d.next_due) ? { freq: 'weekly', interval: 2, start: d.next_due } : null);
+export const debtMinFor = (d, min = d?.min_payment) => { const r = debtRule(d); return r ? (m) => min * occurrences(r, `${m}-01`, lastDay(m)).length : null; };
+// Average monthly minimum (26 payments a year for a 2-week schedule).
+export const debtMonthlyMin = (d, min = d?.min_payment) => (debtRule(d) ? Math.round(min * 26 / 12) : min);
 // paidFirst: { id: cents } already paid toward each debt in startMonth (balances already reflect it).
+// A debt may carry minFor(month) instead of a flat min: the month's minimum then follows its payment schedule, and the
+// snowball for that month is the sum of every debt's minimum that month plus extra (so 3-payment months send more).
 export function snowball(debts, extra, startMonth, maxMonths = 600, paidFirst = {}) {
   const active = snowballOrder(debts.filter((d) => d.balance > 0));
   const bal = new Map(active.map((d) => [d.id, d.balance]));
-  const budget = active.reduce((s, d) => s + Math.max(0, d.min), 0) + Math.max(0, extra || 0);
+  const minOf = (d, m) => Math.max(0, d.minFor ? d.minFor(m) : d.min);
+  const budgetFor = (m) => active.reduce((s, d) => s + minOf(d, m), 0) + Math.max(0, extra || 0);
+  const budget = budgetFor(startMonth);
+  const year = Array.from({ length: 12 }, (_, k) => budgetFor(addMonths(startMonth, k)));
+  const range = { budgetLow: Math.min(...year), budgetHigh: Math.max(...year) };
   const months = [], payoff = {};
-  if (!active.length) return { months, payoff, budget, debtFree: null, totalMonths: 0, stalled: false };
-  if (budget <= 0) return { months, payoff, budget, debtFree: null, totalMonths: 0, stalled: true };
+  if (!active.length) return { months, payoff, budget, ...range, debtFree: null, totalMonths: 0, stalled: false };
+  if (!year.some((v) => v > 0)) return { months, payoff, budget, ...range, debtFree: null, totalMonths: 0, stalled: true };
   let m = startMonth;
   for (let i = 0; i < maxMonths && [...bal.values()].some((b) => b > 0); i++, m = addMonths(m, 1)) {
     const already = i === 0 ? paidFirst : {};
-    let pool = Math.max(0, budget - Object.values(already).reduce((a, v) => a + Math.max(0, v), 0));
+    let pool = Math.max(0, budgetFor(m) - Object.values(already).reduce((a, v) => a + Math.max(0, v), 0));
     const pay = {};
     // 1) minimums (less anything already paid this month)
     for (const d of active) {
       const b = bal.get(d.id);
       if (b <= 0) continue;
-      const p = Math.min(b, Math.max(0, d.min - Math.max(0, already[d.id] || 0)), pool);
+      const p = Math.min(b, Math.max(0, minOf(d, m) - Math.max(0, already[d.id] || 0)), pool);
       if (p > 0) { pay[d.id] = p; pool -= p; bal.set(d.id, b - p); }
     }
     // 2) everything left goes to the smallest remaining balance, cascading
@@ -183,7 +195,7 @@ export function snowball(debts, extra, startMonth, maxMonths = 600, paidFirst = 
     months.push({ month: m, payments: pay, already, balances: Object.fromEntries(bal), total: [...Object.values(pay), ...Object.values(already)].reduce((a, b) => a + b, 0) });
   }
   const done = [...bal.values()].every((b) => b <= 0);
-  return { months, payoff, budget, debtFree: done ? months.at(-1).month : null, totalMonths: months.length, stalled: !done };
+  return { months, payoff, budget, ...range, debtFree: done ? months.at(-1).month : null, totalMonths: months.length, stalled: !done };
 }
 
 // ---------------------------------------------------------------- quick entry ("42.50 costco groceries")

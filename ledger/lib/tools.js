@@ -1,5 +1,5 @@
 // Tools for the Claude app connector (MCP). Plain JSON Schemas; each tool validates its own input.
-import { parseMoney, fmtMoney as $, monthLabel, isDate, isMonth, matchItem } from './budget.js';
+import { parseMoney, fmtMoney as $, monthLabel, isDate, isMonth, matchItem, describeRule } from './budget.js';
 
 const str = (description) => ({ type: 'string', description });
 const num = (description) => ({ type: 'number', description });
@@ -97,7 +97,7 @@ export function buildTools(d, user) {
         const s = d.debtSummary();
         if (!s.debts.length) return 'No debts are set up.';
         const lines = [`Total debt ${$(s.total)} (paid off so far ${$(s.paidTotal)}). Snowball: ${$(s.plan.budget)}/month (minimums + ${$(s.extra)} extra${s.freed ? ` + ${$(s.freed)} freed up from paid-off debts` : ''}). ${s.plan.debtFree ? `Debt-free: ${monthLabel(s.plan.debtFree)}.` : 'Not paid off within the projection – add more to the snowball.'}`];
-        s.order.forEach((x, i) => lines.push(`${i + 1}. ${x.name}: ${$(x.current)} (min ${$(x.min_payment)}${x.due_day ? `, due the ${x.due_day}` : ''}) → paid off ${x.payoff ? monthLabel(x.payoff) : '—'}`));
+        s.order.forEach((x, i) => lines.push(`${i + 1}. ${x.name}: ${$(x.current)} (min ${$(x.min_payment)}${x.freq === 'biweekly' && x.next_due ? ` every 2 weeks, ${describeRule({ freq: 'weekly', interval: 2, start: x.next_due })}` : x.due_day ? `, due the ${x.due_day}` : ''}) → paid off ${x.payoff ? monthLabel(x.payoff) : '—'}`));
         for (const x of s.debts.filter((x) => x.current <= 0)) lines.push(`✅ ${x.name} is paid off`);
         return lines.join('\n');
       },
