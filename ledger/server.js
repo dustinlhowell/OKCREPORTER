@@ -232,8 +232,8 @@ function debtList({ archived = false } = {}) {
       return { ...d, synced, current, progress: d.original > 0 ? Math.max(0, Math.min(1, (d.original - Math.max(0, current)) / d.original)) : 0 };
     });
 }
-function debtPaidIn(d, month) {
-  const from = `${month}-01`, to = B.lastDay(month);
+const debtPaidIn = (d, month) => debtPaidBetween(d, `${month}-01`, B.lastDay(month));
+function debtPaidBetween(d, from, to) {
   return q(`SELECT COALESCE(SUM(CASE WHEN t.kind = 'income' THEN -l.amount ELSE l.amount END), 0) v FROM lines l JOIN txns t ON t.id = l.txn_id WHERE l.item_id = ? AND t.kind != 'transfer' AND t.date >= ? AND t.date <= ?`).get(d.item_id, from, to).v
     + (d.account_id ? q("SELECT COALESCE(SUM(amount), 0) v FROM txns WHERE kind = 'transfer' AND to_account_id = ? AND date >= ? AND date <= ?").get(d.account_id, from, to).v : 0);
 }
@@ -241,14 +241,22 @@ function debtSummary() {
   const debts = debtList(), s = settings(), month = today().slice(0, 7);
   const open = debts.filter((d) => d.current > 0);
   // Minimums of debts already paid off keep rolling into the snowball – the monthly total never shrinks.
-  const freed = debts.filter((d) => d.current <= 0).reduce((a, d) => a + d.min_payment, 0);
+  const freed = debts.filter((d) => d.current <= 0).reduce((a, d) => a + B.debtMonthlyMin(d), 0);
   // Payments already made this month count toward this month's snowball.
   const paidThisMonth = Object.fromEntries(debts.map((d) => [d.id, debtPaidIn(d, month)]));
-  const plan = B.snowball(open.map((d) => ({ id: d.id, name: d.name, balance: d.current, min: d.min_payment })), s.snowball_extra + freed, month, 600,
+  const plan = B.snowball(open.map((d) => ({ id: d.id, name: d.name, balance: d.current, min: d.min_payment, minFor: B.debtMinFor(d) })), s.snowball_extra + freed, month, 600,
     Object.fromEntries(open.map((d) => [d.id, paidThisMonth[d.id] || 0])));
   const order = B.snowballOrder(open.map((d) => ({ ...d, balance: d.current, min: d.min_payment }))).map((d, i) => ({ ...d, rank: i + 1, payoff: plan.payoff[d.id] || null }));
   const total = open.reduce((a, d) => a + d.current, 0), original = debts.reduce((a, d) => a + d.original, 0);
   return { debts, order, plan, extra: s.snowball_extra, freed, total, original, paidTotal: Math.max(0, original - total), paidThisMonth, month };
+}
+// Payment schedule: monthly on due_day, or every 2 weeks starting next_due (its date is required).
+function debtSchedule(b) {
+  if (b.freq === 'biweekly') {
+    if (!B.isDate(b.next_due)) bad('Pick the date of the next payment for an every-2-weeks debt');
+    return { freq: 'biweekly', next_due: b.next_due, due_day: null };
+  }
+  return { freq: 'monthly', next_due: null, due_day: b.due_day ? Math.max(1, Math.min(31, +b.due_day)) : null };
 }
 function ensureDebtGroup() {
   let g = q('SELECT id FROM groups WHERE is_debt = 1 ORDER BY archived, id LIMIT 1').get();
@@ -282,12 +290,23 @@ function scheduled(from, to) {
     out.push({ type: 'bill', id: r.id, name: r.name, payee: r.payee, is_sub: !!r.is_sub, kind: r.kind, date: d, amount: p ? p.amount : r.amount, item_id: r.item_id, item_name: r.item_name, account_id: r.account_id,
       to_account_id: r.to_account_id, autopay: r.autopay, txn_id: p?.id || null, status: p ? 'paid' : skipped.has(key) ? 'skipped' : d < t ? 'overdue' : d === t ? 'due today' : 'upcoming' });
   }
-  // Debt minimums with a due day (unless a recurring bill already covers that debt's category).
+  // Debt minimums on their schedule (unless a recurring bill already covers that debt's category).
   for (const d of debtList()) {
-    if (!d.due_day || d.current <= 0 || (d.item_id && recItems.has(d.item_id))) continue;
+    if (d.current <= 0 || (d.item_id && recItems.has(d.item_id))) continue;
+    const added = new Date(d.created).toLocaleDateString('sv', { timeZone: TZ }), rule = B.debtRule(d);
+    if (rule) { // every 2 weeks: a payment from 10 days before to 3 days after a due date counts for it
+      for (const date of B.occurrences(rule, from, to)) {
+        if (date < added) continue;
+        const pd = debtPaidBetween(d, B.addDays(date, -10), B.addDays(date, 3));
+        out.push({ type: 'debt', id: d.id, name: d.name, kind: 'expense', date, amount: d.min_payment, paid: pd, item_id: d.item_id, item_name: d.item_name,
+          status: pd >= d.min_payment && d.min_payment > 0 ? 'paid' : date < t ? 'overdue' : date === t ? 'due today' : 'upcoming' });
+      }
+      continue;
+    }
+    if (!d.due_day) continue;
     for (const m of B.monthsBetween(from.slice(0, 7), to.slice(0, 7))) {
       const [y, mo] = m.split('-').map(Number), date = B.ymd(y, mo, Math.min(d.due_day, B.daysIn(y, mo)));
-      if (date < from || date > to || date < new Date(d.created).toLocaleDateString('sv', { timeZone: TZ })) continue;
+      if (date < from || date > to || date < added) continue;
       const pd = debtPaidIn(d, m);
       out.push({ type: 'debt', id: d.id, name: d.name, kind: 'expense', date, amount: d.min_payment, paid: pd, item_id: d.item_id, item_name: d.item_name,
         status: pd >= d.min_payment && d.min_payment > 0 ? 'paid' : date < t ? 'overdue' : date === t ? 'due today' : 'upcoming' });
@@ -934,8 +953,9 @@ route('POST', '/api/debts', ({ body, user, origin }) => {
   const id = tx(() => {
     const gid = ensureDebtGroup();
     const itemId = Number(q("INSERT INTO items(group_id, name, emoji, sort) VALUES (?, ?, ?, (SELECT COALESCE(MAX(sort), 0) + 1 FROM items WHERE group_id = ?))").run(gid, name, str(body.emoji, 8) || '💳', gid).lastInsertRowid);
-    return Number(q('INSERT INTO debts(name, kind, balance, as_of, original, min_payment, due_day, item_id, note, account_id, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(name, str(body.kind, 30) || 'credit card', balance, B.isDate(body.as_of) ? body.as_of : today(), original, Math.abs(cents(body.min_payment || 0)), body.due_day ? Math.max(1, Math.min(31, +body.due_day)) : null, itemId, str(body.note, 500), body.account_id ? +body.account_id : null, Date.now()).lastInsertRowid);
+    const sched = debtSchedule(body);
+    return Number(q('INSERT INTO debts(name, kind, balance, as_of, original, min_payment, due_day, item_id, note, account_id, freq, next_due, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(name, str(body.kind, 30) || 'credit card', balance, B.isDate(body.as_of) ? body.as_of : today(), original, Math.abs(cents(body.min_payment || 0)), sched.due_day, itemId, str(body.note, 500), body.account_id ? +body.account_id : null, sched.freq, sched.next_due, Date.now()).lastInsertRowid);
   });
   log(user.id, 'debt', `Added debt ${name} (${$(balance)})`);
   changed(origin, 'debts'); return { id };
@@ -945,7 +965,10 @@ route('PATCH', '/api/debts/:id', ({ params, body, user, origin }) => {
   if (body.name !== undefined) { q('UPDATE debts SET name = ? WHERE id = ?').run(str(body.name, 60), d.id); if (d.item_id) q('UPDATE items SET name = ? WHERE id = ?').run(str(body.name, 60), d.item_id); }
   if (body.kind !== undefined) q('UPDATE debts SET kind = ? WHERE id = ?').run(str(body.kind, 30), d.id);
   if (body.min_payment !== undefined) q('UPDATE debts SET min_payment = ? WHERE id = ?').run(Math.abs(cents(body.min_payment)), d.id);
-  if (body.due_day !== undefined) q('UPDATE debts SET due_day = ? WHERE id = ?').run(body.due_day ? Math.max(1, Math.min(31, +body.due_day)) : null, d.id);
+  if (body.freq !== undefined || body.due_day !== undefined || body.next_due !== undefined) {
+    const sched = debtSchedule({ freq: body.freq ?? d.freq, due_day: body.due_day !== undefined ? body.due_day : d.due_day, next_due: body.next_due !== undefined ? body.next_due : d.next_due });
+    q('UPDATE debts SET freq = ?, due_day = ?, next_due = ? WHERE id = ?').run(sched.freq, sched.due_day, sched.next_due, d.id);
+  }
   if (body.original !== undefined) q('UPDATE debts SET original = ? WHERE id = ?').run(Math.abs(cents(body.original)), d.id);
   if (body.note !== undefined) q('UPDATE debts SET note = ? WHERE id = ?').run(str(body.note, 500), d.id);
   if (body.account_id !== undefined) q('UPDATE debts SET account_id = ? WHERE id = ?').run(body.account_id ? +body.account_id : null, d.id);

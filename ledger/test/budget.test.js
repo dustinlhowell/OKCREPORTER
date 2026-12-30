@@ -73,6 +73,31 @@ test('debt snowball: smallest balance first, minimums roll over, no interest', (
   assert.equal(q.months[0].total, 20000);
 });
 
+test('debt snowball with an every-2-weeks debt: minimums follow its schedule, 3-payment months send more', () => {
+  const bi = { freq: 'biweekly', next_due: '2027-01-13' };
+  assert.deepEqual(B.debtRule(bi), { freq: 'weekly', interval: 2, start: '2027-01-13' });
+  assert.equal(B.debtRule({ freq: 'monthly', due_day: 8 }), null);
+  const minFor = B.debtMinFor(bi, 5000);
+  assert.equal(minFor('2027-01'), 10000); // Jan 13, 27
+  assert.equal(minFor('2027-06'), 15000); // Jun 2, 16, 30
+  assert.equal(B.debtMonthlyMin(bi, 6000), 13000);
+  assert.equal(B.debtMonthlyMin({ freq: 'monthly' }, 6000), 6000);
+  const debts = [{ id: 'car', name: 'Car', balance: 500000, min: 5000, minFor }, { id: 'cc', name: 'Card', balance: 60000, min: 4000 }];
+  const p = B.snowball(debts, 10000, '2027-01');
+  const jan = p.months.find((r) => r.month === '2027-01'), jun = p.months.find((r) => r.month === '2027-06');
+  assert.equal(jan.total, 10000 + 4000 + 10000);
+  assert.equal(jun.total, 15000 + 4000 + 10000);
+  assert.equal(p.budget, 24000);
+  assert.equal(p.budgetLow, 24000); assert.equal(p.budgetHigh, 29000);
+  assert.equal(p.months.reduce((s, r) => s + r.total, 0), 560000);
+  assert.equal(p.payoff.cc, '2027-05'); // $600 at $40 minimum + $100 extra a month (smallest first): Jan–Apr $140, rest in May
+  // A first payment that is still a month away: nothing is due until then, but it is not "stalled".
+  const later = B.snowball([{ id: 'x', balance: 10000, min: 5000, minFor: B.debtMinFor({ freq: 'biweekly', next_due: '2027-03-03' }, 5000) }], 0, '2027-01');
+  assert.equal(later.stalled, false);
+  assert.equal(later.months[0].total, 0);
+  assert.equal(later.payoff.x, '2027-03');
+});
+
 test('quick entry parsing', () => {
   const items = [{ id: 1, name: 'Groceries', kind: 'expense', aliases: 'costco,walmart' }, { id: 2, name: 'Restaurants', kind: 'expense', aliases: 'eating out' }, { id: 3, name: 'Fuel', kind: 'expense' }, { id: 4, name: 'Paycheck 1', kind: 'income' }];
   let r = B.parseQuick('42.50 Costco groceries', items);

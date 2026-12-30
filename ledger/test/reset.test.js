@@ -56,12 +56,38 @@ test('set up a household budget with data, bank records and backups', async () =
   assert.equal(count('bank_accounts'), 1);
 });
 
+test('every-2-weeks debt: calendar shows each payment 14 days apart and marks the one paid', async () => {
+  const t = (await call('GET', '/api/me')).data.today;
+  const next = new Date(Date.parse(t + 'T12:00:00Z') + 2 * 864e5).toISOString().slice(0, 10);
+  assert.equal((await call('POST', '/api/debts', { name: 'Truck', balance: '9000', min_payment: '150', freq: 'biweekly' })).status, 400); // needs a next date
+  const r = await call('POST', '/api/debts', { name: 'Truck', balance: '9000', min_payment: '150', freq: 'biweekly', next_due: next });
+  assert.equal(r.status, 200);
+  const to = new Date(Date.parse(next + 'T12:00:00Z') + 30 * 864e5).toISOString().slice(0, 10);
+  let dues = (await call('GET', `/api/calendar?from=${t}&to=${to}`)).data.scheduled.filter((x) => x.type === 'debt' && x.name === 'Truck');
+  assert.ok(dues.length >= 2);
+  assert.equal(dues[0].date, next);
+  assert.equal((Date.parse(dues[1].date) - Date.parse(dues[0].date)) / 864e5, 14);
+  assert.equal(dues[0].amount, 15000);
+  await call('POST', `/api/debts/${r.data.id}/pay`, { amount: '150', date: t });
+  dues = (await call('GET', `/api/calendar?from=${t}&to=${to}`)).data.scheduled.filter((x) => x.type === 'debt' && x.name === 'Truck');
+  assert.equal(dues[0].status, 'paid');
+  assert.notEqual(dues[1].status, 'paid');
+  const s = (await call('GET', '/api/debts')).data;
+  const truck = s.debts.find((d) => d.name === 'Truck');
+  assert.equal(truck.freq, 'biweekly'); assert.equal(truck.next_due, next); assert.equal(truck.due_day, null);
+  // Switch it to monthly and back.
+  assert.equal((await call('PATCH', `/api/debts/${truck.id}`, { freq: 'monthly', due_day: 20 })).status, 200);
+  const m = (await call('GET', '/api/debts')).data.debts.find((d) => d.id === truck.id);
+  assert.equal(m.freq, 'monthly'); assert.equal(m.due_day, 20); assert.equal(m.next_due, null);
+});
+
 test('reset is refused without RESET, with a wrong password, and keeps the session after a wrong password', async () => {
+  const before = count('txns');
   assert.equal((await call('POST', '/api/reset', { mode: 'budget', password: 'password1', confirm: 'nope' })).status, 400);
   const wrong = await call('POST', '/api/reset', { mode: 'budget', password: 'bad-password', confirm: 'RESET' });
   assert.equal(wrong.status, 403);
   assert.equal((await call('GET', '/api/me')).status, 200);
-  assert.equal(count('txns'), 2);
+  assert.equal(count('txns'), before);
 });
 
 test('"start a new budget" wipes budget and bank data but keeps logins and the phone token', async () => {

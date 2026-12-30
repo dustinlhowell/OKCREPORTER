@@ -92,7 +92,9 @@ export function openDb(file) {
   addCol('txns', 'suggest_item_id', 'INTEGER');
   addCol('recurring', 'is_sub', 'INTEGER NOT NULL DEFAULT 0');
   addCol('recurring', 'cancelled_on', 'TEXT');
-  addCol('debts', 'account_id', 'INTEGER');    // linked account: its bank balance is the debt balance
+  addCol('debts', 'account_id', 'INTEGER');
+  addCol('debts', 'freq', "TEXT NOT NULL DEFAULT 'monthly'"); // 'monthly' (due_day) or 'biweekly' (every 14 days from next_due)
+  addCol('debts', 'next_due', 'TEXT');    // linked account: its bank balance is the debt balance
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS txns_bank ON txns(bank_id) WHERE bank_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS txns_review ON txns(reviewed) WHERE reviewed = 0;`);
   const cache = new Map();

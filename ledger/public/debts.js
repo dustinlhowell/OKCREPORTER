@@ -8,15 +8,16 @@ const KINDS = ['credit card', 'medical', 'personal loan', 'student loan', 'car l
 export async function debtsView(main) {
   const s = await api('GET', '/api/debts');
   const open = s.order, done = s.debts.filter((d) => d.current <= 0);
-  const mins = open.reduce((a, d) => a + d.min_payment, 0);
   const p = s.plan;
+  const mins = p.budget - s.extra - (s.freed || 0);
+  const varies = p.budgetHigh > p.budgetLow;
   const thisMonth = p.months[0]?.payments || {};
   main.innerHTML = `<div class="page debts"><header class="phead"><h1>Debt snowball</h1><span class="sp"></span><button class="btn primary" id="add">＋ Add debt</button></header>
     ${s.debts.length ? `
     <div class="hero">
       <div><span class="lbl">Debt-free</span><b class="big">${p.debtFree ? monthName(p.debtFree) : open.length ? '—' : '🎉 Now!'}</b><span class="sub">${p.debtFree ? `${p.totalMonths} month${p.totalMonths === 1 ? '' : 's'} to go` : open.length ? 'Increase the snowball to get a date' : 'Every debt is paid off'}</span></div>
       <div><span class="lbl">Remaining</span><b class="big">${money0(s.total)}</b><span class="sub">${money0(s.paidTotal)} paid off of ${money0(s.original)}</span>${bar(s.original ? s.paidTotal / s.original * 100 : 0, 'good')}</div>
-      <div><span class="lbl">Snowball each month</span><b class="big">${money0(p.budget)}</b><span class="sub">${money0(mins)} minimums${s.freed ? ` + ${money0(s.freed)} freed up` : ''} + ${money0(s.extra)} extra</span></div>
+      <div><span class="lbl">Snowball ${varies ? 'this month' : 'each month'}</span><b class="big">${money0(p.budget)}</b><span class="sub">${money0(mins)} minimums${s.freed ? ` + ${money0(s.freed)} freed up` : ''} + ${money0(s.extra)} extra${varies ? `<br>${money0(p.budgetLow)}–${money0(p.budgetHigh)} a month: some months have 3 every-2-weeks payments` : ''}</span></div>
     </div>
     <section class="card whatif"><h2>Extra toward debt each month</h2>
       <div class="row wrap"><label class="amount sm"><span>$</span><input id="extra" inputmode="decimal" value="${toInput(s.extra)}" placeholder="0"></label>
@@ -44,7 +45,7 @@ export async function debtsView(main) {
   const ex = $('#extra'), sl = $('#slider');
   const whatIf = () => {
     const extra = fromInput(ex.value);
-    const sim = B.snowball(open.map((d) => ({ id: d.id, name: d.name, balance: d.current, min: d.min_payment })), extra + (s.freed || 0), s.month);
+    const sim = B.snowball(open.map((d) => ({ id: d.id, name: d.name, balance: d.current, min: d.min_payment, minFor: B.debtMinFor(d) })), extra + (s.freed || 0), s.month, 600, Object.fromEntries(open.map((d) => [d.id, s.paidThisMonth[d.id] || 0])));
     const diff = p.totalMonths && sim.totalMonths ? p.totalMonths - sim.totalMonths : 0;
     $('#wi').innerHTML = sim.debtFree ? `Debt-free <b>${monthName(sim.debtFree)}</b>${diff > 0 ? ` · <span class="pos">${diff} month${diff > 1 ? 's' : ''} sooner</span>` : diff < 0 ? ` · <span class="neg">${-diff} month${diff < -1 ? 's' : ''} later</span>` : ''}` : open.length ? '<span class="neg">Not paid off – raise the snowball</span>' : '';
   };
@@ -61,12 +62,19 @@ export async function debtsView(main) {
   }
 }
 
+// "due the 8th" for monthly debts, "every other Wednesday · next Jan 13" for every-2-weeks debts.
+function dueText(d) {
+  const rule = B.debtRule(d);
+  if (rule) { const next = B.occurrences(rule, state.today, B.addDays(state.today, 30))[0]; return ` · ${B.describeRule(rule)}${next ? ` · next ${new Date(next + 'T12:00:00Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })}` : ''}`; }
+  if (!d.due_day) return '';
+  return ` · due the ${d.due_day}${['th', 'st', 'nd', 'rd'][(d.due_day % 100 > 10 && d.due_day % 100 < 14) ? 0 : d.due_day % 10] || 'th'}`;
+}
 function debtCard(d, i, s, thisMonth) {
   const paid = s.paidThisMonth[d.id] || 0, target = (thisMonth[d.id] || 0) + paid;
   return `<section class="dcard card ${i === 0 ? 'focus' : ''}" data-id="${d.id}">
-    <div class="drow"><span class="rank">${i + 1}</span><div class="grow"><b>${esc(d.name)}</b> <span class="muted small">${esc(d.kind)}${d.synced ? ' · 🔗 balance from bank' : ''}${d.due_day ? ` · due the ${d.due_day}${['th', 'st', 'nd', 'rd'][(d.due_day % 100 > 10 && d.due_day % 100 < 14) ? 0 : d.due_day % 10] || 'th'}` : ''}</span>
+    <div class="drow"><span class="rank">${i + 1}</span><div class="grow"><b>${esc(d.name)}</b> <span class="muted small">${esc(d.kind)}${d.synced ? ' · 🔗 balance from bank' : ''}${dueText(d)}</span>
       ${i === 0 ? '<div class="focuslbl">🎯 Focus debt – every extra dollar goes here</div>' : ''}</div><b class="big">${money(d.current)}</b></div>
-    ${bar(d.progress * 100, 'good')}<div class="row small muted"><span>${Math.round(d.progress * 100)}% paid of ${money0(d.original)}</span><span class="sp"></span><span>Min ${money0(d.min_payment)}</span><span>· Paid off <b>${d.payoff ? monthName(d.payoff, 'short') : '—'}</b></span></div>
+    ${bar(d.progress * 100, 'good')}<div class="row small muted"><span>${Math.round(d.progress * 100)}% paid of ${money0(d.original)}</span><span class="sp"></span><span>Min ${money0(d.min_payment)}${B.debtRule(d) ? ' each payment' : ''}</span><span>· Paid off <b>${d.payoff ? monthName(d.payoff, 'short') : '—'}</b></span></div>
     <div class="row small"><span>This month: paid <b>${money0(paid)}</b> of <b>${money0(target)}</b> planned</span>${bar(target ? paid / target * 100 : 0, paid >= target && target ? 'good' : '')}</div>
     <div class="row wrap"><button class="btn primary sm pay">Log payment</button><button class="btn sm bal">Update balance</button><button class="btn sm chg">Add charge</button><button class="btn sm ed">Edit</button></div></section>`;
 }
@@ -90,17 +98,30 @@ function debtEditor(d = null) {
     <label>Name<input name="name" value="${esc(d?.name || '')}" placeholder="e.g. Capital One" required autofocus></label>
     <label>Type<select name="kind">${KINDS.map((k) => `<option ${d?.kind === k ? 'selected' : ''}>${k}</option>`).join('')}</select></label>
     ${d ? '' : '<label>Current balance<input name="balance" inputmode="decimal" placeholder="0.00" required></label>'}
-    <label>Minimum payment<input name="min_payment" inputmode="decimal" value="${toInput(d?.min_payment || 0)}" placeholder="0.00"></label>
-    <label>Due day of month<input name="due_day" type="number" min="1" max="31" value="${d?.due_day || ''}"></label>
+    <label>Payment schedule<select name="freq"><option value="monthly">Monthly</option><option value="biweekly" ${d?.freq === 'biweekly' ? 'selected' : ''}>Every 2 weeks</option></select></label>
+    <label><span class="f-monthly">Minimum payment</span><span class="f-biweekly">Minimum each payment</span><input name="min_payment" inputmode="decimal" value="${toInput(d?.min_payment || 0)}" placeholder="0.00"></label>
+    <label class="f-monthly">Due day of month<input name="due_day" type="number" min="1" max="31" value="${d?.due_day || ''}"></label>
+    <label class="f-biweekly">Next payment date<input name="next_due" type="date" value="${d?.next_due || state.today}"></label>
+    <p class="muted small full f-biweekly" id="dsched"></p>
     <label>Original amount (for progress)<input name="original" inputmode="decimal" value="${toInput(d?.original || 0)}" placeholder="same as balance"></label>
     <label class="full">Linked account<select name="account_id"><option value="">— not linked —</option>${accountOptions(d?.account_id, { kinds: ['credit'] })}</select><small class="muted">For a credit card synced from your bank: its balance comes straight from the bank, and payments you transfer to it count toward the snowball.</small></label>
     <label class="full">Notes<input name="note" value="${esc(d?.note || '')}" placeholder="Account #, website, phone…"></label>
     <div class="row end full">${d ? '<button type="button" class="btn danger" id="del">Delete</button><span class="sp"></span>' : ''}<button class="btn primary">Save</button></div></form>
     ${d ? '' : '<p class="muted small">A matching line is added to the Debt group of your budget – payments logged there come off the balance automatically.</p>'}`, (m, close) => {
     const f = $('form', m);
+    const sync = () => {
+      const bi = f.freq.value === 'biweekly';
+      $$('.f-monthly', m).forEach((x) => (x.hidden = bi)); $$('.f-biweekly', m).forEach((x) => (x.hidden = !bi));
+      if (bi && f.next_due.value) {
+        const r = { freq: 'weekly', interval: 2, start: f.next_due.value }, min = fromInput(f.min_payment.value);
+        $('#dsched', m).textContent = `${B.describeRule(r)} · next: ${B.occurrences(r, f.next_due.value, B.addDays(f.next_due.value, 40)).slice(0, 3).map((x) => new Date(x + 'T12:00:00Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })).join(', ')}${min ? ` · about ${money0(Math.round(min * 26 / 12))} a month (3 payments in some months)` : ''}`;
+      }
+    };
+    f.addEventListener('input', sync); f.addEventListener('change', sync); sync();
     f.onsubmit = async (e) => {
       e.preventDefault();
-      const b = { name: f.name.value, kind: f.kind.value, min_payment: fromInput(f.min_payment.value), due_day: +f.due_day.value || null, note: f.note.value, account_id: +f.account_id.value || null };
+      const bi = f.freq.value === 'biweekly';
+      const b = { name: f.name.value, kind: f.kind.value, min_payment: fromInput(f.min_payment.value), freq: f.freq.value, due_day: bi ? null : +f.due_day.value || null, next_due: bi ? f.next_due.value : null, note: f.note.value, account_id: +f.account_id.value || null };
       if (f.original.value) b.original = fromInput(f.original.value);
       if (!d) b.balance = fromInput(f.balance.value);
       try { await api(d ? 'PATCH' : 'POST', d ? `/api/debts/${d.id}` : '/api/debts', b); close(); toast('Saved'); refresh(); } catch (err) { toast(err.message, 'err'); }
